@@ -16,6 +16,7 @@ def build_learning_graph(llm=None, checkpointer=None, db: Any = None):
     builder.add_node("generate_quiz", create_generate_quiz_node(llm, db)) #出题节点
     builder.add_node("wait_user_answer", create_wait_user_answer_node())
     builder.add_node("evaluate_answer", create_evaluate_and_review_node(llm, db))
+    builder.add_node("evaluate_answer", create_evaluate_and_review_node(llm, db))
     builder.add_node("finalize_result", create_finalize_learning_result_node())
     builder.set_entry_point("generate_quiz")
     builder.add_edge("generate_quiz", "wait_user_answer")
@@ -155,18 +156,34 @@ def create_evaluate_and_review_node(llm=None, db: Any = None):
     """创建评分点评节点。"""
 
     def node(state: LearningWorkflowState) -> dict[str, Any]:
+        from app.agent.a2a import A2AEnvelope
+        
         data = invoke_json(llm, _build_dynamic_evaluation_prompt(state, db), provider="deepseek")
         score = int(data.get("score") or 0)
         score = max(0, min(score, 100))
         weaknesses = [str(item) for item in ensure_list(data.get("weaknesses")) if str(item).strip()]
         evaluation = {"score": score, "items": ensure_list(data.get("items"))}
         review = str(data.get("display_text") or data.get("review") or "本次练习已完成，请根据错题继续复习。")
+        
+        has_weakness = bool(weaknesses)
+        envelope = A2AEnvelope(
+            from_agent="learning_evaluator",
+            payload_type="weak_points",
+            payload={
+                "run_id": _state_get(state, "run_id", ""),
+                "score": score,
+                "weaknesses": weaknesses,
+                "review": review,
+            },
+            next_agent="note_archiver" if has_weakness else None,
+            confidence=0.9 if has_weakness else 0.4,
+        )
         return {
             "evaluation": evaluation,
             "score": score,
             "weaknesses": weaknesses,
             "review": review,
-            # "a2a_envelope": envelope.model_dump(),
+            "a2a_envelope": envelope.model_dump(),
             "status": "completed",
         }
 

@@ -403,3 +403,75 @@ generate_quiz → wait_user_answer(interrupt) → evaluate_answer → finalize_r
 - **单例 + 懒加载 + 进程锁**：模型只加载一次、不调不用、多进程不抢下载，避免每个请求都重新初始化 embedding 模型。
 - **规则配置化**：新增工作流只加规则表条目；路由决策与业务实现完全解耦。
 
+
+## 第八阶段：A2A 专家接力（测评结果 → 自动归档笔记）
+
+### 目标
+
+打通"专家 Agent 之间"的自动协作：学习测评评分完成后，不再依赖用户手动点"生成笔记"，而是由评分 Agent 主动把薄弱点交给笔记 Agent。核心问题是**多 Agent 互调容易失控**——直接函数调用会形成硬耦合，谁都能调谁、出错互相拖垮。因此用一份最小信封 + 一个集中调度器把"谁能推给谁"管住。
+
+### 接力链路
+
+```
+evaluate_answer(评分) → 产出 a2a_envelope → 落库 state
+   → 交卷接口提交后触发 dispatch → 校验信封 → 白名单+置信度 → note_archiver
+   → 生成 Markdown 笔记 → 幂等落库 notes → 回写 workflow_runs 追踪字段
+```
+
+### 完成内容
+
+1. **A2A 信封（最小契约）**
+   - `A2AEnvelope{from_agent, payload_type, payload, next_agent, confidence}`：只保留 5 个字段，不定义复杂的多轮协议。
+   - `payload` 是自由字典（本轮为 `run_id / score / weaknesses / review`），新增业务类型不用改信封结构。
+   - 价值点：Agent 之间只依赖信封模型，不依赖彼此的服务类，新增专家不改存量代码。
+
+2. **接力调度器（中央闸门）**
+   - `decide_next_agent()` 三重校验：
+     - **置信度熔断**：`confidence < 0.6` 不接力，防止低质量评分污染下游；
+     - **无建议不接力**：`next_agent` 为空直接停；
+     - **白名单校验**：`HANDOFF_RULES` 只允许 `learning_evaluator → (difficulty_learner, note_archiver)`，越权返回空。
+   - 价值点：把"能不能接力"集中在一处判断，而不是散落在各个 Agent 的 if 里。
+
+3. **评分节点产出信封**
+   - 有薄弱点时构造信封：`from_agent=learning_evaluator`、`payload_type=weak_points`、`next_agent=note_archiver`、`confidence=0.9`。
+   - 无薄弱点时不指定下游，`confidence=0.4`（同时触发置信度熔断），双重保证"没问题就不打扰笔记 Agent"。
+   - 信封随图状态落到 `workflow_runs.state_json`，交卷后仍可取到。
+
+4. **统一派发服务（handler 注册表）**
+   - `A2AHandoffService.dispatch()`：`无信封 → skipped`、`格式非法 → blocked`、`未通过校验 → skipped/blocked`、`handler 缺失 → pending`、`执行异常 → failed`、`成功 → dispatched`。
+   - `register_handler()` 维护 `agent_name → handler` 注册表，接入新 Agent 只需注册，不改编排代码。
+   - 价值点：六种结果状态语义明确，前端和日志都能区分"没需要接力"和"接力失败"。
+
+5. **笔记归档 Agent**
+   - 输入来源双通道：优先用内存 `state`；无 state 时按 `payload.run_id` 回查 `workflow_runs.state_json`。
+   - 越权校验：`state.user_id` 与当前用户不一致直接 403。
+   - Prompt 三段兜底：模板表 → 模板缺 `{state_json}` 占位符则自动追加 → 模板为空用内置模板。
+   - 模板变量只注入 `request_text / question_count / weak_topics`，其余未知占位符一律清空，防止 `{}` 泄漏到正文。
+   - 输出约束：只收 Markdown 正文，强制包含「测评概览 / 薄弱点总结 / 错题复盘 / 复习建议」四段；模型返回空内容直接判失败。
+   - 后处理：清除残留占位符、从首个 `#` 标题提取标题（兜底首行 / "学习测评复盘"）、标签取薄弱点前 3 个。
+
+6. **笔记落库与幂等**
+   - `notes` 表：`user_id / session_id / source_run_id / note_type / title / content(MEDIUMTEXT) / tags(JSON) / metadata(JSON)`。
+   - 唯一约束 `uk_note_source(user_id, source_run_id)`：同一测评重复派发只落一条；命中已有记录直接返回，不覆盖用户可能的编辑。
+   - `_mark_workflow_note_completed()` 只往 `state_json` 回写 `note_id / note_status`，**不把整篇笔记塞回工作流状态**，避免状态 JSON 膨胀。
+   - 价值点：幂等键放在数据库层，多进程并发也不会产生重复笔记。
+
+7. **后台异步派发**
+   - 交卷接口先用 `BackgroundTasks` 把接力提交到后台，响应里只返回 `pending`，不阻塞用户看评分。
+   - 后台任务独立 `SessionLocal()` 会话，跑完 `finally` 关闭，避免与主请求事务共享连接。
+   - 价值点：评分接口 P99 不受笔记生成（一次大模型调用）影响。
+
+8. **交卷 / 状态查询路由**
+   - `POST /learning/{run_id}/submit`：交卷 → 评分 → 触发 A2A → 返回 `score / evaluation / weaknesses / review / next_agent / handoff_result`。
+   - `GET /learning/{run_id}`：按 `run_id` 恢复工作流状态（含 `a2a_envelope / note_id`），用于刷新后继续。
+   - 价值点：前端一次交卷就能拿到评分，并在同一个响应里知道"笔记是否已在后台生成"。
+
+### 关键设计（生产级要点）
+
+- **信封即协议，调度器即网关**：Agent 之间不直接互调，只产出信封；由调度器决定是否放行。新增下游 Agent = 注册一个 handler + 加一条白名单。
+- **三重接力校验**：置信度、显式建议、白名单缺一不可。任何一条不过就不接力，宁可少做也不做错。
+- **幂等落库**：`(user_id, source_run_id)` 唯一约束兜底，重试、重复交卷、后台重跑都不会产生重复笔记。
+- **状态瘦身**：工作流状态只存 `note_id / note_status` 追踪字段，正文单独入 `notes` 表，避免 `state_json` 越滚越大。
+- **双通道取数**：内存 state 优先（省一次查询），缺失时按 `run_id` 回查 DB（支持跨请求恢复）。
+- **失败不反噬主链路**：笔记生成失败只返回 `failed` 状态，评分结果照常返回给用户，不影响主流程。
+

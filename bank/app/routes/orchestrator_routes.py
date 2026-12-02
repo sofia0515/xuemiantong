@@ -6,8 +6,8 @@ from fastapi import APIRouter, Depends
 from sqlalchemy.orm import Session
 
 from app.core import StandardResponse, common_error_responses
+from app.core.deps import CurrentUser
 from app.db import get_db
-from app.db.tables import User
 from app.schemas import AgentTaskStartRequest, AgentTaskStartResponse
 from app.services.orchestrator_service import OrchestratorService
 
@@ -24,7 +24,7 @@ DBSession = Annotated[Session, Depends(get_db)]
 def start_agent_task(
     payload: AgentTaskStartRequest,
     db: DBSession,
-    current_user: User,
+    current_user: CurrentUser,
 ) -> Any:
     """根据智能体名称和关键词选择工作流；未命中时直接复用通用聊天流。"""
     result = OrchestratorService(db).start_task(

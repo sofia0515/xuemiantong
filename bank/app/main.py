@@ -3,7 +3,7 @@ from app.db.database import engine, get_db
 from fastapi import  FastAPI
 from contextlib import asynccontextmanager
 from app.services.prompt_template_service import prompt_template_manager
-from app.routes import orchestrator_router
+from app.routes import orchestrator_router, learning_workflow_router
 
 @asynccontextmanager
 async def lifespan(_: FastAPI):
@@ -18,3 +18,4 @@ async def lifespan(_: FastAPI):
 app = FastAPI(title="User CRUD API", version="1.0.0", lifespan=lifespan)
 
 app.include_router(orchestrator_router, prefix="/agent/tasks", tags=["agent_tasks"])
+app.include_router(learning_workflow_router, prefix="/learning/workflow", tags=["learning_workflow"])

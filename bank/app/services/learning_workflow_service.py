@@ -199,6 +199,16 @@ class LearningWorkflowService:
         )
         return final_state
 
+    def get_run(self, user_id: int, run_id: str) -> dict[str, Any]:
+        """按 run_id 恢复当前用户的学习工作流状态。"""
+        run = WorkflowRunService.get_run_or_404(self.db, user_id, run_id)
+        if run.workflow_type != LEARNING_WORKFLOW_TYPE:
+            raise_error(code=400, message="工作流类型不匹配")
+        state = self._plain_state(run.state_json or {})
+        state["run_id"] = run.run_id
+        state["status"] = run.status
+        return state
+
     def _evaluate_answer_state(self, run_id: str, answers: list[dict[str, Any]]) -> dict[str, Any]:
         """执行评分图并返回最终状态。"""
         from langgraph.types import Command

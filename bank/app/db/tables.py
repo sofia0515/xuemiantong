@@ -347,3 +347,25 @@ class User(Base):
         comment="创建时间 Unix 秒",
     )
 
+class Note(Base):
+    """笔记表：保存智能体生成的 Markdown 笔记。"""
+
+    __tablename__ = "notes"
+    __table_args__ = (
+        UniqueConstraint("user_id", "source_run_id", name="uk_note_source"),
+        Index("idx_user_note_type", "user_id", "note_type"),
+        {"comment": "笔记表"},
+    )
+
+    id: Mapped[int] = mapped_column(primary_key=True, autoincrement=True, comment="主键")
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id"), index=True, nullable=False, comment="用户 FK")
+    session_id: Mapped[int | None] = mapped_column(index=True, nullable=True, comment="来源会话ID")
+    source_run_id: Mapped[str | None] = mapped_column(String(64), index=True, nullable=True, comment="来源工作流运行ID")
+    note_type: Mapped[str | None] = mapped_column(String(64), nullable=True, comment="笔记类型")
+    title: Mapped[str] = mapped_column(String(255), nullable=False, comment="笔记标题")
+    content: Mapped[str] = mapped_column(MEDIUMTEXT, nullable=False, comment="Markdown 正文")
+    tags: Mapped[list[str] | None] = mapped_column(JSON, nullable=True, comment="知识点标签 JSON数组")
+    metadata_json: Mapped[dict | None] = mapped_column("metadata", JSON, nullable=True, comment="扩展元数据 JSON")
+    created_at: Mapped[int] = mapped_column(BigInteger, nullable=False, default=_unix_ts, comment="创建时间 Unix 秒")
+    updated_at: Mapped[int] = mapped_column(
+        BigInteger, nullable=False, default=_unix_ts, onupdate=_unix_ts, comment="更新时间 Unix 秒")

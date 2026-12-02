@@ -5,10 +5,13 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any, Union
 
+from fastapi import BackgroundTasks
 from fastapi.responses import StreamingResponse
 from sqlalchemy.orm import Session
 
 from app.core import raise_error
+from app.db import SessionLocal
+from app.services.a2a_handoff_service import A2AHandoffService
 from app.services.learning_workflow_service import LEARNING_WORKFLOW_TYPE, LearningWorkflowService
 from app.services.prompt_template_service import AGENT_CONFIG
 from app.services.stream_chat_service import StreamChatService
@@ -18,6 +21,7 @@ CHAT_ROUTE_TYPE = "chat"
 WORKFLOW_ROUTE_TYPE = "workflow"
 QUIZ_AGENT = "quiz_generate_workflow"
 
+@dataclass(frozen=True)
 class WorkflowRouteRule:
     """工作流路由规则：先关键词快筛，再语义兜底。"""
 
@@ -133,3 +137,36 @@ class OrchestratorService:
     def _keyword_hit(text: str, keywords: tuple[str, ...]) -> bool:
         """宽松关键词快筛，明确出题意图无需加载语义模型。"""
         return any(keyword in text for keyword in keywords)
+
+
+    def dispatch_a2a_handoff(
+        self,
+        state: dict[str, Any],
+        user_id: int,
+        background_tasks: BackgroundTasks | None = None,
+    ) -> dict[str, Any]:
+        """统一触发 A2A 接力派发；可选后台执行，避免接口同步等待下游 Agent。"""
+        if background_tasks is None:
+            return A2AHandoffService(self.db).dispatch(
+                state.get("a2a_envelope"),
+                context={"state": state, "user_id": user_id},
+            )
+
+        envelope = state.get("a2a_envelope") if isinstance(state, dict) else None
+        if not isinstance(envelope, dict) or not envelope.get("next_agent"):
+            return {"status": "skipped", "next_agent": None, "reason": "没有需要接力的下游 Agent"}
+
+        background_tasks.add_task(self._dispatch_a2a_handoff_task, state, user_id)
+        return {"status": "pending", "next_agent": envelope.get("next_agent"), "reason": "A2A 接力已提交后台执行"}
+
+    @staticmethod
+    def _dispatch_a2a_handoff_task(state: dict[str, Any], user_id: int) -> None:
+        db = SessionLocal()
+        try:
+            result = OrchestratorService(db).dispatch_a2a_handoff(state, user_id)
+            print(f"[Orchestrator][A2A] 后台接力结束：run_id={state.get('run_id')}, next_agent={result.get('next_agent')}, status={result.get('status')}")
+        except Exception as exc:
+            print(f"[Orchestrator][A2A] 后台接力异常：run_id={state.get('run_id')}, error={exc}")
+        finally:
+            db.close()
+    
