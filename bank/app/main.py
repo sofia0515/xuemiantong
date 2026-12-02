@@ -3,6 +3,7 @@ from app.db.database import engine, get_db
 from fastapi import  FastAPI
 from contextlib import asynccontextmanager
 from app.services.prompt_template_service import prompt_template_manager
+from app.routes import orchestrator_router
 
 @asynccontextmanager
 async def lifespan(_: FastAPI):
@@ -15,3 +16,5 @@ async def lifespan(_: FastAPI):
     yield
 
 app = FastAPI(title="User CRUD API", version="1.0.0", lifespan=lifespan)
+
+app.include_router(orchestrator_router, prefix="/agent/tasks", tags=["agent_tasks"])

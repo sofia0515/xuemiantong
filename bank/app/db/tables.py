@@ -326,3 +326,24 @@ class WorkflowRun(Base):
     completed_at: Mapped[int | None] = mapped_column(
         BigInteger, nullable=True, comment="完成时间 Unix 秒")
 
+class User(Base):
+    """用户表：系统登录主体。"""
+
+    __tablename__ = "users"
+
+    # 自增主键，内部唯一标识。
+    id: Mapped[int] = mapped_column(primary_key=True, autoincrement=True)
+    # unique=True 数据库层防重名；index=True 便于注册时唯一性查询。
+    username: Mapped[str] = mapped_column(
+        String(20), unique=True, index=True, nullable=False)
+    # 仅存密码哈希，不存明文。
+    password: Mapped[str] = mapped_column(String(255), nullable=False)
+    avatar: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    # 插入时未赋值则由 ORM 用 default 写入当前 Unix 秒。
+    create_time: Mapped[int] = mapped_column(
+        BigInteger,
+        nullable=False,
+        default=_unix_ts,
+        comment="创建时间 Unix 秒",
+    )
+

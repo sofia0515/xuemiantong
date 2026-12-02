@@ -339,3 +339,67 @@ generate_quiz → wait_user_answer(interrupt) → evaluate_answer → finalize_r
 
 - Checkpointer 当前是 `MemorySaver`（进程内存），多实例部署或重启会丢失断点，需换 Redis / PostgreSQL checkpointer。
 - 超时机制：用户中断后一直不交卷，run 记录永久停在 `waiting_answer`，需要定时任务清理或过期失效。
+
+
+## 第七阶段：流程总控（统一入口 + 混合意图路由）
+
+### 目标
+
+给前端一个"统一入口"：不管用户点的是哪个智能体，都先打到同一个接口，由总控决定**走工作流还是走普通流式聊天**。把"该走哪条链路"的决策从四个前端按钮收敛到后端一处，前端不再需要为每个 Agent 写独立请求分支。
+
+### 路由决策
+
+```
+请求 → agent_name 白名单校验 → 未配置规则则直接 chat
+                              → 关键词快筛命中 → workflow
+                              → 未命中 → 语义相似度兜底 → 过阈值 workflow / 否则 chat
+```
+
+- **关键词快筛**：出题意图有强特征词（题 / 出题 / 刷题 / 测验 / 测评…），字符串包含即可判定，零模型开销，覆盖绝大多数明确请求。
+- **语义兜底**：关键词没命中时，用 Embedding 相似度判断（"检测一下我对这个知识点的掌握情况"这类不含"题"字的表达），过阈值才走工作流。
+- 每次决策都返回 `reason`（`关键词快筛命中` / `语义确认命中(score: 0.69)` / `均未命中`），便于线上排查"为什么没走工作流"。
+
+### 完成内容
+
+1. **统一响应契约**
+   - `StandardResponse{code, message, data}` 作为成功响应统一外壳，`ErrorResponse{code, message, detail}` 作为错误外壳。
+   - `common_error_responses` 预置 400 / 401 / 404 / 409 / 422 / 429 / 500 七个错误码的 OpenAPI 描述，各路由直接复用，接口文档里能看到完整错误定义。
+   - 价值点：前端只写一套响应拦截器，不用适配各接口不同的返回结构。
+
+2. **接口模型与参数校验**
+   - `AgentTaskStartRequest`：`session_id > 0`、`request_text` 长度 1~8000、`session_model ∈ [0,2]`、`question_count ≥ 1`（默认 5）、`agent_name` 最长 64。
+   - `AgentTaskStartResponse`：`route_type / target_agent / workflow_type / run_id / status / data`。
+   - 价值点：非法参数在 Pydantic 层就被拦下，业务层拿到的都是干净数据。
+
+3. **总控路由层**
+   - `POST /start`：`DBSession` 依赖注入 + `current_user` 注入，只做"收参数 → 调服务 → 包响应"，不含业务逻辑。
+   - 双形态响应：服务返回 `dict` 时包成 `StandardResponse`（JSON），返回 `StreamingResponse` 时**原样透传**（SSE 不能被 JSON 序列化）。
+   - 价值点：一个入口同时支持"一次性 JSON"和"流式 SSE"两种交付形式，前端按 `Content-Type` 分流即可。
+
+4. **总控服务（只做编排，不做业务）**
+   - 命中 `learning_quiz`：调用 `LearningWorkflowService.start()` 出题，返回 `run_id + status + quiz`，前端渲染答题表单。
+   - 未命中：查 `AGENT_CONFIG` 拿 `scene`，调用 `StreamChatService.stream_chat()` 返回 SSE 流。
+   - 价值点：总控层只负责"选路 + 启动物化"，出题逻辑在阶段六、聊天逻辑在阶段三，职责不重叠。
+
+5. **路由规则表**
+   - `WORKFLOW_ROUTE_RULES`：以智能体名称为 key，配置 `workflow_type`、`required_keywords`、`intent_examples`、`threshold`。
+   - 新增一个工作流只需加一条规则，总控代码不动，符合开闭原则。
+   - 未知智能体直接抛 400，避免拼错名字悄悄降级成普通聊天。
+
+6. **轻量语义意图分类器**
+   - `fastembed` + `BAAI/bge-small-zh-v1.5`（小体积中文向量模型），把用户输入和"意图示例句"分别向量化，做 L2 归一化后取余弦相似度最高者。
+   - 最高分低于阈值（默认 0.55，出题规则用 0.5）则回落 `default_label`（chat），**只做"是/不是"判定，不引入大模型调用**。
+   - 实例按 `(model_name, kwargs)` 做进程内单例，模型**懒加载**：不调分类就不加载，首次调用才初始化。
+   - 模型加载失败只置 `_load_failed` 标记并降级返回 `chat`，不重复重试、不抛异常打断主链路。
+   - Windows 专项处理：跨进程文件锁（`msvcrt.locking`）防止多 worker 同时下载模型；缓存目录冲突（`EEXIST / winerror 183`）时清缓存重试一次；启动前清理下载中断残留的 `tmp` 目录。
+   - 价值点：零 API 成本、毫秒级（模型加载后）的意图判断，且在 Windows 多进程环境下可稳定首次下载。
+
+### 关键设计（生产级要点）
+
+- **便宜判断先行**：关键词 `in` 判断是 O(n) 字符串匹配，语义模型是重操作。先快后慢，绝大多数请求不会触发向量计算。
+- **双形态出参**：同一路由返回 JSON 或 SSE，靠 `isinstance(result, dict)` 分流，避免为流式单独开接口。
+- **可观测的决策**：路由返回 `reason` 和 `score`，出问题能直接看出是"关键词没配"还是"阈值太高"。
+- **降级而非报错**：模型下载失败、向量计算出错、文本为空，统统返回 `chat` 默认标签——最差情况退化成"普通聊天"，而不是 500。
+- **单例 + 懒加载 + 进程锁**：模型只加载一次、不调不用、多进程不抢下载，避免每个请求都重新初始化 embedding 模型。
+- **规则配置化**：新增工作流只加规则表条目；路由决策与业务实现完全解耦。
+
